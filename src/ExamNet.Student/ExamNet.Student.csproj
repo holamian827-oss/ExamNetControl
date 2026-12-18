@@ -13,6 +13,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Native\x64\WinDivert.dll" />
+    <EmbeddedResource Include="Native\x64\WinDivert64.sys" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\ExamNet.Shared\ExamNet.Shared.csproj" />
   </ItemGroup>
 </Project>

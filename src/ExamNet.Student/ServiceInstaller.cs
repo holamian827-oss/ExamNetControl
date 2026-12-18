@@ -31,10 +31,10 @@ internal static class ServiceInstaller
             return 1;
         }
 
-        // Stop existing service if present
-        RunSc($"stop {Defaults.ServiceName}");
-        Thread.Sleep(1000);
-        RunSc($"delete {Defaults.ServiceName}");
+        // Stop existing service and wait cleanly until it is fully stopped before overwriting exe
+        RunProcess("sc.exe", $"stop {Defaults.ServiceName}");
+        WaitUntilServiceStopped(TimeSpan.FromSeconds(10));
+        RunProcess("sc.exe", $"delete {Defaults.ServiceName}");
         Thread.Sleep(500);
 
         Directory.CreateDirectory(StudentConfig.InstallDir);
@@ -44,20 +44,20 @@ internal static class ServiceInstaller
         }
 
         cfg.SaveToProgramData();
+        HardenProgramDataAcl();
 
         var binPath = $"\"{StudentConfig.InstalledExePath}\"";
-        int rc = RunSc($"create {Defaults.ServiceName} binPath= {binPath} start= auto obj= LocalSystem DisplayName= \"{Defaults.ServiceDisplayName}\"");
+        int rc = RunProcess("sc.exe", $"create {Defaults.ServiceName} binPath= {binPath} start= auto obj= LocalSystem DisplayName= \"{Defaults.ServiceDisplayName}\"");
         if (rc != 0)
         {
             Console.WriteLine("错误：创建 Windows 服务失败。");
             return rc;
         }
 
-        RunSc($"description {Defaults.ServiceName} \"{Defaults.ServiceDescription}\"");
-        // Auto-restart on unexpected crash (3s, 5s, 10s)
-        RunSc($"failure {Defaults.ServiceName} reset= 86400 actions= restart/3000/restart/5000/restart/10000");
+        RunProcess("sc.exe", $"description {Defaults.ServiceName} \"{Defaults.ServiceDescription}\"");
+        RunProcess("sc.exe", $"failure {Defaults.ServiceName} reset= 86400 actions= restart/3000/restart/5000/restart/10000");
 
-        rc = RunSc($"start {Defaults.ServiceName}");
+        rc = RunProcess("sc.exe", $"start {Defaults.ServiceName}");
         if (rc != 0)
         {
             Console.WriteLine("警告：服务已创建，但启动失败，请检查 Windows 事件查看器日志。");
@@ -66,7 +66,7 @@ internal static class ServiceInstaller
 
         Console.WriteLine("安装成功！");
         Console.WriteLine($"  安装路径: {StudentConfig.InstalledExePath}");
-        Console.WriteLine($"  配置文件: {StudentConfig.ProgramDataConfigPath}");
+        Console.WriteLine($"  配置文件: {StudentConfig.ProgramDataConfigPath} (已锁定权限：仅 SYSTEM 与管理员可读)");
         Console.WriteLine($"  教室编号: {cfg.RoomId}");
         Console.WriteLine($"  服务名称: {Defaults.ServiceName} (已启动，LocalSystem，开机自启)");
         return 0;
@@ -88,12 +88,12 @@ internal static class ServiceInstaller
             return 2;
         }
 
-        RunSc($"stop {Defaults.ServiceName}");
-        Thread.Sleep(1000);
-        int rc = RunSc($"delete {Defaults.ServiceName}");
+        RunProcess("sc.exe", $"stop {Defaults.ServiceName}");
+        WaitUntilServiceStopped(TimeSpan.FromSeconds(10));
+        int rc = RunProcess("sc.exe", $"delete {Defaults.ServiceName}");
 
         if (rc == 0)
-            Console.WriteLine("服务已停止并卸载（WFP 规则已由系统自动回收）。");
+            Console.WriteLine("服务已停止并卸载（过滤规则已由系统自动回收）。");
         else
             Console.WriteLine("卸载完成（若提示服务不存在，说明此前已卸载）。");
 
@@ -116,16 +116,35 @@ internal static class ServiceInstaller
             return 2;
         }
 
-        // Stopping the service immediately closes the dynamic WFP session and restores internet
-        RunSc($"stop {Defaults.ServiceName}");
+        RunProcess("sc.exe", $"stop {Defaults.ServiceName}");
+        WaitUntilServiceStopped(TimeSpan.FromSeconds(10));
         Console.WriteLine("已停止学生端服务，网络已立即恢复正常。");
         Console.WriteLine($"如需重新启用，请运行：sc start {Defaults.ServiceName}");
         return 0;
     }
 
-    public static int Status()
+    public static int Status() => RunProcess("sc.exe", $"query {Defaults.ServiceName}");
+
+    /// <summary>
+    /// Restricts C:\ProgramData\ExamNetControl to SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544) only,
+    /// preventing standard-user students from reading SharedSecret out of student-config.json.
+    /// </summary>
+    private static void HardenProgramDataAcl()
     {
-        return RunSc($"query {Defaults.ServiceName}");
+        var dir = StudentConfig.ProgramDataDir;
+        RunProcess("icacls.exe", $"\"{dir}\" /inheritance:r /grant:r \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"", quiet: true);
+    }
+
+    private static void WaitUntilServiceStopped(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            var (rc, output) = RunProcessCapture("sc.exe", $"query {Defaults.ServiceName}");
+            if (rc != 0 || output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase))
+                return;
+            Thread.Sleep(400);
+        }
     }
 
     private static void ApplyCliOverrides(StudentConfig cfg, string[] args)
@@ -167,9 +186,17 @@ internal static class ServiceInstaller
         return null;
     }
 
-    private static int RunSc(string arguments)
+    private static int RunProcess(string fileName, string arguments, bool quiet = false)
     {
-        var psi = new ProcessStartInfo("sc.exe", arguments)
+        var (rc, output) = RunProcessCapture(fileName, arguments);
+        if (!quiet && !string.IsNullOrWhiteSpace(output))
+            Console.WriteLine(output.Trim());
+        return rc;
+    }
+
+    private static (int ExitCode, string Output) RunProcessCapture(string fileName, string arguments)
+    {
+        var psi = new ProcessStartInfo(fileName, arguments)
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,
@@ -180,8 +207,7 @@ internal static class ServiceInstaller
         var stdout = proc.StandardOutput.ReadToEnd();
         var stderr = proc.StandardError.ReadToEnd();
         proc.WaitForExit();
-        if (!string.IsNullOrWhiteSpace(stdout)) Console.WriteLine(stdout.Trim());
-        if (!string.IsNullOrWhiteSpace(stderr)) Console.WriteLine(stderr.Trim());
-        return proc.ExitCode;
+        var combined = string.IsNullOrWhiteSpace(stderr) ? stdout : $"{stdout}\n{stderr}";
+        return (proc.ExitCode, combined);
     }
 }

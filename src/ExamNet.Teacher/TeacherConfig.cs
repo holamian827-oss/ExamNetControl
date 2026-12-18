@@ -14,9 +14,10 @@ public sealed class TeacherConfig
     public int DnsRefreshIntervalSeconds { get; set; } = Defaults.DnsRefreshIntervalSeconds;
     public List<string> WhitelistLines { get; set; } = new()
     {
-        "# 每行填写一个允许访问的域名、链接或 IP/CIDR",
+        "# 每行填写一个允许访问的域名、通配符域名、链接或 IP/CIDR",
         "# 示例：",
-        "# www.example.com",
+        "# *.luogu.com.cn",
+        "# pintia.cn",
         "# 202.112.0.0/16"
     };
 

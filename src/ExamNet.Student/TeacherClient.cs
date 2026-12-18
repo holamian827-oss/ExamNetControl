@@ -12,7 +12,7 @@ public sealed class TeacherClient
     private readonly StudentConfig _config;
     private readonly ILogger<TeacherClient> _logger;
     private readonly Func<PolicyUpdate, IPAddress, Task<PolicyAck>> _onPolicy;
-    private readonly Func<(bool IsLocked, int IpCount, string? LastError)> _getStatus;
+    private readonly Func<(bool IsLocked, int RuleCount, string Engine, string? LastError)> _getStatus;
 
     private long _lastContactTicks = DateTimeOffset.UtcNow.UtcTicks;
     private IPAddress? _connectedTeacherIp;
@@ -24,7 +24,7 @@ public sealed class TeacherClient
         StudentConfig config,
         ILogger<TeacherClient> logger,
         Func<PolicyUpdate, IPAddress, Task<PolicyAck>> onPolicy,
-        Func<(bool IsLocked, int IpCount, string? LastError)> getStatus)
+        Func<(bool IsLocked, int RuleCount, string Engine, string? LastError)> getStatus)
     {
         _config = config;
         _logger = logger;
@@ -122,22 +122,44 @@ public sealed class TeacherClient
         await tcp.ConnectAsync(teacherIp, port, connectCts.Token).ConfigureAwait(false);
         tcp.NoDelay = true;
 
+        await using var stream = tcp.GetStream();
+
+        // 1. Wait for server AuthChallenge (eliminates clock-skew issues on dead-CMOS lab PCs!)
+        using var challengeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        challengeCts.CancelAfter(TimeSpan.FromSeconds(5));
+        var challengeEnv = await FrameIO.ReadEnvelopeAsync(stream, challengeCts.Token).ConfigureAwait(false);
+        if (challengeEnv is null ||
+            challengeEnv.Type != MessageTypes.Challenge ||
+            !challengeEnv.Verify(_config.RoomId, _config.SharedSecret))
+        {
+            _logger.LogWarning("Teacher {Ip}:{Port} failed challenge authentication (room/secret mismatch).", teacherIp, port);
+            return;
+        }
+
+        var challenge = challengeEnv.DeserializePayload<AuthChallenge>();
+        if (challenge is null || string.IsNullOrWhiteSpace(challenge.SessionNonce))
+            return;
+
+        var sessionKey = Security.DeriveSessionKey(_config.SharedSecret, challenge.SessionNonce);
+        long sendSeq = 0;
+        long nextMinRecvSeq = 1;
+
         Volatile.Write(ref _connectedTeacherIp, teacherIp);
         TouchContact();
 
         var localIp = (tcp.Client.LocalEndPoint as IPEndPoint)?.Address.ToString() ?? string.Empty;
-        _logger.LogInformation("Connected to teacher {Ip}:{Port}", teacherIp, port);
+        _logger.LogInformation("Authenticated with teacher {Ip}:{Port}", teacherIp, port);
 
-        await using var stream = tcp.GetStream();
         using var writeLock = new SemaphoreSlim(1, 1);
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         async Task SendAsync<T>(string type, T payload)
         {
-            var env = SignedEnvelope.Create(type, _config.RoomId, _config.SharedSecret, payload);
             await writeLock.WaitAsync(sessionCts.Token).ConfigureAwait(false);
             try
             {
+                long seq = ++sendSeq;
+                var env = SignedEnvelope.Create(type, _config.RoomId, sessionKey, seq, payload);
                 await FrameIO.WriteEnvelopeAsync(stream, env, sessionCts.Token).ConfigureAwait(false);
             }
             finally
@@ -153,7 +175,9 @@ public sealed class TeacherClient
             HostName = Environment.MachineName,
             LocalIp = localIp,
             RoomId = _config.RoomId,
-            IsLocked = st.IsLocked
+            Version = Defaults.Version,
+            IsLocked = st.IsLocked,
+            FilterEngine = st.Engine
         }).ConfigureAwait(false);
 
         var heartbeatTask = Task.Run(async () =>
@@ -166,7 +190,8 @@ public sealed class TeacherClient
                 {
                     StudentId = _config.StudentId,
                     IsLocked = current.IsLocked,
-                    ActiveWhitelistIpCount = current.IpCount,
+                    ActiveWhitelistCount = current.RuleCount,
+                    FilterEngine = current.Engine,
                     LastError = current.LastError
                 }).ConfigureAwait(false);
             }
@@ -182,11 +207,12 @@ public sealed class TeacherClient
                 if (env is null)
                     break;
 
-                if (!env.Verify(_config.RoomId, _config.SharedSecret, checkTimestamp: true))
+                if (!env.Verify(_config.RoomId, sessionKey, nextMinRecvSeq))
                 {
-                    _logger.LogWarning("Rejected message with invalid signature or room/timestamp.");
+                    _logger.LogWarning("Rejected message with invalid session signature or sequence.");
                     continue;
                 }
+                nextMinRecvSeq = env.Seq + 1;
 
                 TouchContact();
 

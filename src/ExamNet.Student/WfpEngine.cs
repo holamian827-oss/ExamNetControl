@@ -87,8 +87,8 @@ public sealed class WfpEngine : IDisposable
                 AddPortPermit(WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, WfpNative.IPPROTO_UDP, 67, 13, "Permit DHCPv4");
                 AddPortPermit(WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, WfpNative.IPPROTO_UDP, 547, 13, "Permit DHCPv6");
 
-                // 5. Permit DNS (port 53) to configured system DNS servers (weight 12)
-                var dnsServers = GetSystemDnsServers();
+                // 5. Permit DNS (port 53 only) to system + trusted public DNS servers (weight 12)
+                var dnsServers = WinDivertEngine.CollectAllowedDnsServers();
                 if (dnsServers.Count > 0)
                 {
                     foreach (var dns in dnsServers)

@@ -6,6 +6,7 @@ namespace ExamNet.Shared;
 
 public static class MessageTypes
 {
+    public const string Challenge = "challenge";
     public const string Hello = "hello";
     public const string Heartbeat = "heartbeat";
     public const string Policy = "policy";
@@ -18,7 +19,7 @@ public sealed class SignedEnvelope
 {
     public string Type { get; set; } = string.Empty;
     public string RoomId { get; set; } = string.Empty;
-    public long Timestamp { get; set; }
+    public long Seq { get; set; }
     public string Nonce { get; set; } = string.Empty;
     public string Payload { get; set; } = string.Empty;
     public string Signature { get; set; } = string.Empty;
@@ -29,33 +30,32 @@ public sealed class SignedEnvelope
         WriteIndented = false
     };
 
-    public static SignedEnvelope Create<T>(string type, string roomId, string secret, T payloadObj)
+    public static SignedEnvelope Create<T>(string type, string roomId, string signingKey, long seq, T payloadObj)
     {
         var payloadJson = JsonSerializer.Serialize(payloadObj, JsonOptions);
-        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var nonce = Security.NewNonce();
-        var signingData = Security.BuildEnvelopeSigningData(type, roomId, timestamp, nonce, payloadJson);
+        var nonce = Security.NewNonce(8);
+        var signingData = Security.BuildEnvelopeSigningData(type, roomId, seq, nonce, payloadJson);
         return new SignedEnvelope
         {
             Type = type,
             RoomId = roomId,
-            Timestamp = timestamp,
+            Seq = seq,
             Nonce = nonce,
             Payload = payloadJson,
-            Signature = Security.ComputeHmac(secret, signingData)
+            Signature = Security.ComputeHmac(signingKey, signingData)
         };
     }
 
-    public bool Verify(string expectedRoomId, string secret, bool checkTimestamp = true)
+    public bool Verify(string expectedRoomId, string signingKey, long minExpectedSeq = 0)
     {
         if (!string.Equals(RoomId, expectedRoomId, StringComparison.Ordinal))
             return false;
 
-        if (checkTimestamp && !Security.IsTimestampValid(Timestamp))
+        if (Seq < minExpectedSeq)
             return false;
 
-        var signingData = Security.BuildEnvelopeSigningData(Type, RoomId, Timestamp, Nonce, Payload);
-        return Security.VerifyHmac(secret, signingData, Signature);
+        var signingData = Security.BuildEnvelopeSigningData(Type, RoomId, Seq, Nonce, Payload);
+        return Security.VerifyHmac(signingKey, signingData, Signature);
     }
 
     public T? DeserializePayload<T>()

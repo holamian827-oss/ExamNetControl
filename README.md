@@ -1,62 +1,56 @@
-# ExamNetControl — 学校电脑室考试网络控制系统
+# ExamNetControl — 学校电脑室考试网络控制系统 (v1.1.0)
 
 纯局域网运行的 Windows 10/11（64 位）考试网络控制系统，打包为两个独立的单文件 `.exe`（无需在学生机安装 .NET 运行库，无需外网服务）。
 
-## 核心特性
-- **零驱动、不改系统防火墙规则**：学生端使用 Windows 原生 **WFP 动态会话 (`FWPM_SESSION_FLAG_DYNAMIC`)** 独立子层过滤，不触碰 Windows Defender 防火墙全局配置。
-- **崩溃 / 重启必恢复**：进程意外崩溃、被终止或电脑重启时，Windows 内核（BFE）自动回收全部规则；同时内置**教师端失联自动解锁**兜底（默认 60 秒）。
-- **多机房隔离**：每个教室独立的 `教室编号 (RoomId)` + `通信密钥 (Secret)`，全链路 `HMAC-SHA256` 签名校验。
-- **防普通学生关闭**：学生端以 `LocalSystem` Windows 系统服务开机自启，普通标准用户无法在任务管理器结束或停止服务；支持设置卸载/解锁管理员密码。
-- **灵活控制**：支持全班一键锁定/解锁、单台锁定/放行/恢复跟随、白名单实时下发与 `.txt` 模板导入导出。
+## v1.1.0 核心特性
+- **真 TLS SNI + HTTP Host 域名过滤（默认 WinDivert 引擎）**：
+  - 内嵌官方签名 `WinDivert 2.2.2`（`WinDivert.dll` + `WinDivert64.sys`），运行时自动释放到安装目录，保持单文件部署。
+  - **彻底免疫 CDN IP 漂移**：按首包 TLS `ClientHello` SNI（支持 Chrome ML-KEM 大包分片重组）与 HTTP `Host` 实时判定，自动拦截外网 UDP 443 (QUIC) 强制走 TCP TLS，未命中白名单直接回 `TCP RST` 秒拒（并同步切断锁定前已建立的外网长连接）。
+  - **原生支持通配符域名**：如 `*.luogu.com.cn`、`*.edu.cn`，且同一 CDN IP 上只放行白名单域名，杜绝串站。
+  - **内网零损耗**：环回、全部私有网段（`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、`fc00::/7`、`fe80::/10`）在内核过滤表达式中直接跳过，不经过用户态。
+  - **全面放行 DNS (端口 53)**：动态扫描网卡全部系统 DNS 服务器 + 常用公共 DNS（仅放行 53 端口，不放行 443 防 DoH 绕过）。
+- **WFP 动态会话自动兜底**：若个别机器因杀软策略拦截驱动加载，自动降级为 Windows 原生 **WFP 动态会话 (`FWPM_SESSION_FLAG_DYNAMIC`)** 独立子层过滤，不改系统原有防火墙规则。
+- **崩溃 / 重启必恢复**：WinDivert 句柄关闭或 WFP 动态会话断开时，系统瞬间自动放行全部流量；同时内置**教师端失联自动解锁**看门狗（默认 60 秒，可调）。
+- **机房安全加固**：
+  - **Challenge-Response 会话密钥**：每次连接由教师端下发随机 Challenge 派生会话密钥 + 单调递增序号，**完全免疫老旧机房主板电池没电导致的时间偏差**。
+  - **配置文件权限锁定**：`--install` 自动用 `icacls` 移除 `C:\ProgramData\ExamNetControl` 的普通用户读取权限（仅 `SYSTEM` 与管理员可读），防止学生偷看通信密钥。
+  - **考试期间掉线提醒**：锁定期间若有学生机断线/拔网线，教师端顶部红色警报条高亮 + 声音提醒。
 
 ---
 
-## 一、编译与打包（仅在开发机执行一次）
+## 一、编译与打包（开发机）
 
 1. 安装 **.NET 8 SDK**（x64）：
    ```powershell
    winget install Microsoft.DotNet.SDK.8
    ```
-   或从微软官网下载：https://dotnet.microsoft.com/download/dotnet/8.0
-2. 安装完成后**重新打开** PowerShell，进入 `ExamNetControl` 目录运行：
+2. 重新打开 PowerShell，进入 `ExamNetControl` 目录运行：
    ```powershell
    .\build.ps1
    ```
-3. 打包完成后，在 `dist\` 目录获得两个独立文件：
-   - `ExamNetTeacher.exe`（教师端）
-   - `ExamNetStudent.exe`（学生端）
+3. 产物生成在 `dist\` 目录：`ExamNetTeacher.exe` 和 `ExamNetStudent.exe`。
 
 ---
 
 ## 二、部署步骤
 
 ### 1. 教师机部署
-1. 将 `ExamNetTeacher.exe` 复制到教师机任意目录（例如 `D:\ExamNet\`），双击运行。
-2. 首次启动时，若 Windows 防火墙弹出提示，请勾选 **专用网络/域网络** 并点击 **允许访问**（需放行 TCP `45679` 和 UDP `45678`）。
-   - 如需手动放行（管理员 PowerShell）：
-     ```powershell
-     netsh advfirewall firewall add rule name="ExamNetTeacher-TCP" dir=in action=allow protocol=TCP localport=45679
-     netsh advfirewall firewall add rule name="ExamNetTeacher-UDP" dir=in action=allow protocol=UDP localport=45678
-     ```
-3. 点击 **系统设置 / 导出配置**：
-   - 修改本教室的 **教室编号**（如 `room-101`、`room-102`）和 **通信密钥**（建议点击“随机”）。
-   - 可选填写 **学生端卸载/解锁密码**（如 `teacher123`）。
-   - 若机房禁止 UDP 广播或教师机与学生机跨网段，请填写 **固定教师端 IP**。
-   - 点击 **导出 student-config.json** 并点击 **保存设置**。
+1. 复制 `ExamNetTeacher.exe` 到教师机任意目录双击运行。
+2. 首次启动允许 Windows 防火墙放行 TCP `45679` 和 UDP `45678`（或管理员运行）：
+   ```powershell
+   netsh advfirewall firewall add rule name="ExamNetTeacher-TCP" dir=in action=allow protocol=TCP localport=45679
+   netsh advfirewall firewall add rule name="ExamNetTeacher-UDP" dir=in action=allow protocol=UDP localport=45678
+   ```
+3. 点击 **系统设置 / 导出配置**，设好本教室的 **教室编号**、**通信密钥**（建议点“随机”），可选设 **学生端卸载/解锁密码**，点击 **导出 student-config.json** 并保存。
 
-### 2. 学生机部署（在解除还原卡/冰点保护后执行）
-将 `ExamNetStudent.exe` 和导出的 `student-config.json` 放到学生机同一目录（如 U 盘或同传目录），以 **管理员身份** 打开命令行执行：
+### 2. 学生机部署（解除还原卡保护后执行）
+将 `ExamNetStudent.exe` 与 `student-config.json` 放同一目录，以 **管理员身份** 运行：
 
 ```cmd
 ExamNetStudent.exe --install --config student-config.json
 ```
 
-程序会自动：
-- 复制自身到 `C:\Program Files\ExamNetControl\ExamNetStudent.exe`
-- 保存配置到 `C:\ProgramData\ExamNetControl\student-config.json`
-- 注册为开机自启 Windows 服务 `ExamNetStudentService`（`LocalSystem` 权限，崩溃自动重启）并立即启动
-
-安装完成后重新开启还原卡保护即可。
+> **杀软提示**：如果机房安装了 360 / 火绒 / 腾讯电脑管家等安全软件，建议在开启还原卡前将 `C:\Program Files\ExamNetControl\` 加入信任白名单，避免拦截 `WinDivert64.sys`（即使被拦截也会自动降级到 WFP，但加信任可享受完整 SNI + 通配符体验）。
 
 ---
 
@@ -66,23 +60,20 @@ ExamNetStudent.exe --install --config student-config.json
 :: 查看服务状态
 ExamNetStudent.exe --status
 
+:: 自检 WinDivert 过滤语法、TLS SNI / HTTP Host 解析与通配符匹配
+ExamNetStudent.exe --selftest
+
 :: 紧急解锁（立即停止服务并恢复网络）
 ExamNetStudent.exe --unlock --password 你的密码
 
 :: 卸载学生端服务
 ExamNetStudent.exe --uninstall --password 你的密码
 
-:: 前台调试模式（用于本机测试，查看日志输出）
+:: 前台调试模式
 ExamNetStudent.exe --run-console
 ```
 
 ---
 
-## 四、常见问题与注意事项
-1. **白名单与 HTTPS 路径**：HTTPS 加密了 URL 路径，系统仅支持**域名级**放行。如果粘贴了 `https://example.com/exam`，程序会自动提取 `example.com`。
-2. **多台机房学生机时间差**：通信签名允许最多 **10 分钟** 的时钟偏差，请尽量保持教师机与学生机系统时间接近。
-3. **局域网内网始终放行**：`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`fc00::/7`、`fe80::/10` 以及已连接的教师机 IP 默认永久放行。
-4. **学生机没有出现在列表中**：
-   - 检查双方 `RoomId` 与 `SharedSecret` 是否一致。
-   - 检查教师机是否放行了 TCP `45679` 端口。
-   - 如果机房交换机禁用了 UDP 广播，请在导出配置时填写 **固定教师端 IP**。
+## 四、第三方组件说明
+本项目内嵌官方签名版 [WinDivert 2.2.2](https://github.com/basil00/Divert)（LGPLv3 / GPLv2 双协议），详见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。

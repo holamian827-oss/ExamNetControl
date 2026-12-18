@@ -12,8 +12,8 @@
         </Grid.RowDefinitions>
 
         <TextBlock Grid.Row="0" TextWrapping="Wrap" Foreground="#475569" FontSize="12.5" Margin="0,0,0,10">
-            每行填写一个允许访问的域名、完整链接或 IP/CIDR（以 # 开头为注释）。局域网内网 IP 默认始终放行，无需重复添加。
-            提示：HTTPS 协议仅支持域名级放行，粘贴完整网址时将自动提取域名。
+            每行填写一个允许访问的域名、通配符域名（如 *.luogu.com.cn）、完整链接或 IP/CIDR（# 开头为注释）。
+            局域网内网与 DNS(53) 默认放行；WinDivert 引擎按真实 TLS SNI / HTTP Host 匹配，不受 CDN IP 漂移影响。
         </TextBlock>
 
         <TextBox Grid.Row="1" x:Name="EditorBox" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"

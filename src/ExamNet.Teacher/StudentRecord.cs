@@ -7,13 +7,25 @@ namespace ExamNet.Teacher;
 
 public sealed class StudentRecord : INotifyPropertyChanged
 {
+    private static readonly Brush OfflineBrush = CreateFrozenBrush(185, 28, 28); // red-700
+    private static readonly Brush LockedBrush = CreateFrozenBrush(217, 119, 6);  // amber-600
+    private static readonly Brush OnlineBrush = CreateFrozenBrush(21, 128, 61);  // green-700
+
+    private static Brush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
     private string _hostName = string.Empty;
     private string _ipAddress = string.Empty;
     private bool _isOnline;
     private bool _isLocked;
     private ControlMode _mode = ControlMode.FollowClass;
     private DateTime _lastSeen = DateTime.Now;
-    private int _activeWhitelistIpCount;
+    private int _activeWhitelistCount;
+    private string _filterEngine = "待机";
     private string? _lastError;
 
     public string StudentId { get; init; } = string.Empty;
@@ -21,7 +33,7 @@ public sealed class StudentRecord : INotifyPropertyChanged
     public string HostName
     {
         get => _hostName;
-        set { if (SetField(ref _hostName, value)) OnPropertyChanged(nameof(HostName)); }
+        set => SetField(ref _hostName, value);
     }
 
     public string IpAddress
@@ -52,7 +64,6 @@ public sealed class StudentRecord : INotifyPropertyChanged
             {
                 OnPropertyChanged(nameof(StatusText));
                 OnPropertyChanged(nameof(StatusBrush));
-                OnPropertyChanged(nameof(ToggleButtonText));
             }
         }
     }
@@ -63,10 +74,7 @@ public sealed class StudentRecord : INotifyPropertyChanged
         set
         {
             if (SetField(ref _mode, value))
-            {
                 OnPropertyChanged(nameof(ModeText));
-                OnPropertyChanged(nameof(IsOverridden));
-            }
         }
     }
 
@@ -80,10 +88,16 @@ public sealed class StudentRecord : INotifyPropertyChanged
         }
     }
 
-    public int ActiveWhitelistIpCount
+    public int ActiveWhitelistCount
     {
-        get => _activeWhitelistIpCount;
-        set => SetField(ref _activeWhitelistIpCount, value);
+        get => _activeWhitelistCount;
+        set => SetField(ref _activeWhitelistCount, value);
+    }
+
+    public string FilterEngine
+    {
+        get => _filterEngine;
+        set => SetField(ref _filterEngine, value);
     }
 
     public string? LastError
@@ -95,8 +109,6 @@ public sealed class StudentRecord : INotifyPropertyChanged
                 OnPropertyChanged(nameof(StatusText));
         }
     }
-
-    public bool IsOverridden => Mode != ControlMode.FollowClass;
 
     public string StatusText
     {
@@ -112,9 +124,9 @@ public sealed class StudentRecord : INotifyPropertyChanged
     {
         get
         {
-            if (!IsOnline) return new SolidColorBrush(Color.FromRgb(185, 28, 28)); // red-700
-            if (IsLocked) return new SolidColorBrush(Color.FromRgb(217, 119, 6));  // amber-600
-            return new SolidColorBrush(Color.FromRgb(21, 128, 61));                // green-700
+            if (!IsOnline) return OfflineBrush;
+            if (IsLocked) return LockedBrush;
+            return OnlineBrush;
         }
     }
 
@@ -126,8 +138,6 @@ public sealed class StudentRecord : INotifyPropertyChanged
     };
 
     public string LastSeenText => LastSeen.ToString("HH:mm:ss");
-
-    public string ToggleButtonText => IsLocked ? "解锁" : "锁定";
 
     public event PropertyChangedEventHandler? PropertyChanged;
 

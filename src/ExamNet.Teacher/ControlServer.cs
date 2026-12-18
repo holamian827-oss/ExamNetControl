@@ -16,7 +16,8 @@ public sealed record StudentSnapshot(
     bool IsLocked,
     ControlMode Mode,
     DateTime LastSeen,
-    int ActiveWhitelistIpCount,
+    int ActiveWhitelistCount,
+    string FilterEngine,
     string? LastError);
 
 public sealed class ControlServer : IDisposable
@@ -31,6 +32,7 @@ public sealed class ControlServer : IDisposable
 
     public bool ClassLocked => _classLocked;
     public event Action<StudentSnapshot>? StudentUpdated;
+    public event Action<string, string>? StudentOfflineDuringLock;
     public event Action<string>? LogMessage;
 
     public ControlServer(TeacherConfig config)
@@ -46,7 +48,7 @@ public sealed class ControlServer : IDisposable
 
         _listener = new TcpListener(IPAddress.Any, _config.TcpControlPort);
         _listener.Start();
-        Log($"控制服务已启动：TCP 端口 {_config.TcpControlPort}，UDP 发现端口 {_config.UdpDiscoveryPort}，教室 {_config.RoomId}");
+        Log($"控制服务已启动 (v{Defaults.Version})：TCP {_config.TcpControlPort}，UDP {_config.UdpDiscoveryPort}，教室 {_config.RoomId}");
 
         _ = Task.Run(() => AcceptLoopAsync(_listener, ct), ct);
         _ = Task.Run(() => BroadcastLoopAsync(ct), ct);
@@ -60,9 +62,7 @@ public sealed class ControlServer : IDisposable
         _listener = null;
 
         foreach (var kv in _sessions)
-        {
             kv.Value.Dispose();
-        }
         _sessions.Clear();
 
         foreach (var kv in _states)
@@ -83,7 +83,6 @@ public sealed class ControlServer : IDisposable
         _classLocked = locked;
         Interlocked.Increment(ref _revision);
 
-        // Reset per-student overrides when switching whole class
         foreach (var st in _states.Values)
         {
             if (st.Mode != ControlMode.FollowClass)
@@ -130,6 +129,13 @@ public sealed class ControlServer : IDisposable
         await BroadcastPolicyAsync().ConfigureAwait(false);
     }
 
+    public async Task PushSettingsAsync()
+    {
+        Interlocked.Increment(ref _revision);
+        Log("系统参数已更新，正在同步给在线学生机...");
+        await BroadcastPolicyAsync().ConfigureAwait(false);
+    }
+
     public void RemoveStudent(string studentId)
     {
         if (_sessions.TryRemove(studentId, out var s))
@@ -150,9 +156,7 @@ public sealed class ControlServer : IDisposable
         foreach (var kv in _sessions)
         {
             if (_states.TryGetValue(kv.Key, out var st))
-            {
                 tasks.Add(SendPolicyToSessionAsync(kv.Value, st));
-            }
         }
         await Task.WhenAll(tasks).ConfigureAwait(false);
     }
@@ -214,17 +218,35 @@ public sealed class ControlServer : IDisposable
         {
             using var _ = client;
             await using var stream = client.GetStream();
-            session = new ClientSession(client, stream, _config.RoomId, _config.SharedSecret);
 
-            // First message must be Hello within 5 seconds
+            // 1. Send Challenge with fresh per-connection nonce (immune to student CMOS clock drift!)
+            var sessionNonce = Security.NewNonce(16);
+            var challengeEnv = SignedEnvelope.Create(MessageTypes.Challenge, _config.RoomId, _config.SharedSecret, 0, new AuthChallenge
+            {
+                SessionNonce = sessionNonce,
+                RoomId = _config.RoomId,
+                ServerVersion = Defaults.Version
+            });
+            using (var chalCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                chalCts.CancelAfter(TimeSpan.FromSeconds(5));
+                await FrameIO.WriteEnvelopeAsync(stream, challengeEnv, chalCts.Token).ConfigureAwait(false);
+            }
+
+            var sessionKey = Security.DeriveSessionKey(_config.SharedSecret, sessionNonce);
+            session = new ClientSession(client, stream, _config.RoomId, sessionKey);
+            long nextMinRecvSeq = 1;
+
+            // 2. Expect Hello signed with derived sessionKey
             using var helloCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             helloCts.CancelAfter(TimeSpan.FromSeconds(5));
             var first = await FrameIO.ReadEnvelopeAsync(stream, helloCts.Token).ConfigureAwait(false);
-            if (first is null || first.Type != MessageTypes.Hello || !first.Verify(_config.RoomId, _config.SharedSecret, checkTimestamp: true))
+            if (first is null || first.Type != MessageTypes.Hello || !first.Verify(_config.RoomId, sessionKey, nextMinRecvSeq))
             {
-                Log($"拒绝来自 {remoteIp} 的未认证连接（教室号/密钥/时间不匹配）。");
+                Log($"拒绝来自 {remoteIp} 的未认证连接（教室号或密钥不匹配）。");
                 return;
             }
+            nextMinRecvSeq = first.Seq + 1;
 
             var hello = first.DeserializePayload<StudentHello>();
             if (hello is null || string.IsNullOrWhiteSpace(hello.StudentId))
@@ -240,6 +262,7 @@ public sealed class ControlServer : IDisposable
             state.IpAddress = string.IsNullOrWhiteSpace(hello.LocalIp) ? remoteIp : hello.LocalIp;
             state.IsOnline = true;
             state.IsLocked = hello.IsLocked;
+            state.FilterEngine = string.IsNullOrWhiteSpace(hello.FilterEngine) ? "待机" : hello.FilterEngine;
             state.LastSeen = DateTime.Now;
             state.LastError = null;
             Emit(state);
@@ -255,8 +278,9 @@ public sealed class ControlServer : IDisposable
                 if (env is null)
                     break;
 
-                if (!env.Verify(_config.RoomId, _config.SharedSecret, checkTimestamp: true))
+                if (!env.Verify(_config.RoomId, sessionKey, nextMinRecvSeq))
                     continue;
+                nextMinRecvSeq = env.Seq + 1;
 
                 state.LastSeen = DateTime.Now;
 
@@ -268,7 +292,9 @@ public sealed class ControlServer : IDisposable
                         {
                             state.IsOnline = true;
                             state.IsLocked = hb.IsLocked;
-                            state.ActiveWhitelistIpCount = hb.ActiveWhitelistIpCount;
+                            state.ActiveWhitelistCount = hb.ActiveWhitelistCount;
+                            if (!string.IsNullOrWhiteSpace(hb.FilterEngine))
+                                state.FilterEngine = hb.FilterEngine;
                             state.LastError = hb.LastError;
                             Emit(state);
                         }
@@ -280,6 +306,9 @@ public sealed class ControlServer : IDisposable
                         if (ack is not null)
                         {
                             state.IsLocked = ack.AppliedLocked;
+                            if (!string.IsNullOrWhiteSpace(ack.FilterEngine))
+                                state.FilterEngine = ack.FilterEngine;
+                            state.ActiveWhitelistCount = ack.ActiveWhitelistCount;
                             state.LastError = ack.Success ? null : ack.Error;
                             Emit(state);
                         }
@@ -300,11 +329,13 @@ public sealed class ControlServer : IDisposable
             if (studentId is not null && session is not null)
             {
                 _sessions.TryRemove(new KeyValuePair<string, ClientSession>(studentId, session));
-                if (_states.TryGetValue(studentId, out var st) && !_sessions.ContainsKey(studentId))
+                if (_states.TryGetValue(studentId, out var st) && !_sessions.ContainsKey(studentId) && st.IsOnline)
                 {
                     st.IsOnline = false;
                     Emit(st);
                     Log($"学生机离线：{st.HostName} ({st.IpAddress})");
+                    if (ComputeEffectiveLock(st))
+                        StudentOfflineDuringLock?.Invoke(st.HostName, st.IpAddress);
                 }
             }
             session?.Dispose();
@@ -339,20 +370,14 @@ public sealed class ControlServer : IDisposable
                     {
                         await udp.SendAsync(bytes, new IPEndPoint(target, _config.UdpDiscoveryPort), ct).ConfigureAwait(false);
                     }
-                    catch
-                    {
-                        // Ignore per-interface broadcast errors
-                    }
+                    catch { }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
             }
-            catch
-            {
-                // Ignore transient errors
-            }
+            catch { }
 
             await Task.Delay(2500, ct).ConfigureAwait(false);
         }
@@ -373,6 +398,8 @@ public sealed class ControlServer : IDisposable
                         s.Dispose();
                     Emit(st);
                     Log($"学生机心跳超时离线：{st.HostName}");
+                    if (ComputeEffectiveLock(st))
+                        StudentOfflineDuringLock?.Invoke(st.HostName, st.IpAddress);
                 }
             }
         }
@@ -433,7 +460,8 @@ public sealed class ControlServer : IDisposable
             st.IsLocked,
             st.Mode,
             st.LastSeen,
-            st.ActiveWhitelistIpCount,
+            st.ActiveWhitelistCount,
+            st.FilterEngine,
             st.LastError));
     }
 
@@ -450,7 +478,8 @@ public sealed class ControlServer : IDisposable
         public bool IsLocked { get; set; }
         public ControlMode Mode { get; set; } = ControlMode.FollowClass;
         public DateTime LastSeen { get; set; } = DateTime.Now;
-        public int ActiveWhitelistIpCount { get; set; }
+        public int ActiveWhitelistCount { get; set; }
+        public string FilterEngine { get; set; } = "待机";
         public string? LastError { get; set; }
     }
 
@@ -459,26 +488,28 @@ public sealed class ControlServer : IDisposable
         private readonly TcpClient _client;
         private readonly NetworkStream _stream;
         private readonly string _roomId;
-        private readonly string _secret;
+        private readonly string _sessionKey;
         private readonly SemaphoreSlim _writeLock = new(1, 1);
+        private long _sendSeq;
         private bool _disposed;
 
-        public ClientSession(TcpClient client, NetworkStream stream, string roomId, string secret)
+        public ClientSession(TcpClient client, NetworkStream stream, string roomId, string sessionKey)
         {
             _client = client;
             _stream = stream;
             _roomId = roomId;
-            _secret = secret;
+            _sessionKey = sessionKey;
         }
 
         public async Task SendAsync<T>(string type, T payload)
         {
             if (_disposed) return;
-            var env = SignedEnvelope.Create(type, _roomId, _secret, payload);
             await _writeLock.WaitAsync().ConfigureAwait(false);
             try
             {
                 if (_disposed) return;
+                long seq = ++_sendSeq;
+                var env = SignedEnvelope.Create(type, _roomId, _sessionKey, seq, payload);
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 await FrameIO.WriteEnvelopeAsync(_stream, env, cts.Token).ConfigureAwait(false);
             }

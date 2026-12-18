@@ -2,6 +2,7 @@ namespace ExamNet.Shared;
 
 public static class Defaults
 {
+    public const string Version = "1.1.0";
     public const string RoomId = "room-101";
     public const string SharedSecret = "change-me-exam-secret-101";
     public const int UdpDiscoveryPort = 45678;
@@ -13,7 +14,18 @@ public static class Defaults
     public const int DnsIpGracePeriodSeconds = 300;
     public const string ServiceName = "ExamNetStudentService";
     public const string ServiceDisplayName = "ExamNet Student Network Control Service";
-    public const string ServiceDescription = "Controls outbound internet access during lab exams using a dynamic WFP session.";
+    public const string ServiceDescription = "Controls outbound internet access during lab exams using WinDivert SNI inspection with dynamic WFP fallback.";
+
+    public static readonly string[] WellKnownDnsServers =
+    {
+        "223.5.5.5", "223.6.6.6",
+        "119.29.29.29", "114.114.114.114", "114.114.115.115",
+        "180.76.76.76",
+        "8.8.8.8", "8.8.4.4",
+        "1.1.1.1", "1.0.0.1",
+        "2400:3200::1", "2400:3200:baba::1",
+        "2001:4860:4860::8888", "2606:4700:4700::1111"
+    };
 }
 
 public enum ControlMode
@@ -32,21 +44,30 @@ public sealed class DiscoveryBeacon
     public string Signature { get; set; } = string.Empty;
 }
 
+public sealed class AuthChallenge
+{
+    public string SessionNonce { get; set; } = string.Empty;
+    public string RoomId { get; set; } = string.Empty;
+    public string ServerVersion { get; set; } = Defaults.Version;
+}
+
 public sealed class StudentHello
 {
     public string StudentId { get; set; } = string.Empty;
     public string HostName { get; set; } = string.Empty;
     public string LocalIp { get; set; } = string.Empty;
     public string RoomId { get; set; } = string.Empty;
-    public string Version { get; set; } = "1.0.0";
+    public string Version { get; set; } = Defaults.Version;
     public bool IsLocked { get; set; }
+    public string FilterEngine { get; set; } = "待机";
 }
 
 public sealed class StudentHeartbeat
 {
     public string StudentId { get; set; } = string.Empty;
     public bool IsLocked { get; set; }
-    public int ActiveWhitelistIpCount { get; set; }
+    public int ActiveWhitelistCount { get; set; }
+    public string FilterEngine { get; set; } = "待机";
     public string? LastError { get; set; }
 }
 
@@ -64,5 +85,7 @@ public sealed class PolicyAck
     public long Revision { get; set; }
     public bool AppliedLocked { get; set; }
     public bool Success { get; set; }
+    public string FilterEngine { get; set; } = "待机";
+    public int ActiveWhitelistCount { get; set; }
     public string? Error { get; set; }
 }

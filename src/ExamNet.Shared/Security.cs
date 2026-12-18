@@ -5,8 +5,6 @@ namespace ExamNet.Shared;
 
 public static class Security
 {
-    private const long MaxClockSkewSeconds = 600;
-
     public static string ComputeHmac(string secret, string payload)
     {
         var keyBytes = Encoding.UTF8.GetBytes(secret);
@@ -26,17 +24,18 @@ public static class Security
         return CryptographicOperations.FixedTimeEquals(actualBytes, expectedBytes);
     }
 
-    public static bool IsTimestampValid(long unixSeconds)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        return Math.Abs(now - unixSeconds) <= MaxClockSkewSeconds;
-    }
+    /// <summary>
+    /// Derives a per-connection session key from the room secret and server-issued challenge nonce.
+    /// This provides strong replay protection without requiring synchronized wall clocks across lab PCs.
+    /// </summary>
+    public static string DeriveSessionKey(string sharedSecret, string sessionNonce)
+        => ComputeHmac(sharedSecret, $"SESSION|{sessionNonce}");
 
     public static string BuildBeaconSigningData(string roomId, int tcpPort, string teacherName, long timestamp)
         => $"BEACON|{roomId}|{tcpPort}|{teacherName}|{timestamp}";
 
-    public static string BuildEnvelopeSigningData(string type, string roomId, long timestamp, string nonce, string payloadJson)
-        => $"MSG|{type}|{roomId}|{timestamp}|{nonce}|{payloadJson}";
+    public static string BuildEnvelopeSigningData(string type, string roomId, long seq, string nonce, string payloadJson)
+        => $"MSG|{type}|{roomId}|{seq}|{nonce}|{payloadJson}";
 
     public static string HashPassword(string password)
     {
@@ -51,7 +50,7 @@ public static class Security
     public static bool VerifyPassword(string password, string stored)
     {
         if (string.IsNullOrEmpty(stored))
-            return true; // No password configured
+            return true;
 
         var parts = stored.Split(':');
         if (parts.Length != 2)
@@ -70,5 +69,5 @@ public static class Security
         }
     }
 
-    public static string NewNonce() => Convert.ToHexString(RandomNumberGenerator.GetBytes(8));
+    public static string NewNonce(int byteLength = 16) => Convert.ToHexString(RandomNumberGenerator.GetBytes(byteLength));
 }

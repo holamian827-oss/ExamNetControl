@@ -33,6 +33,11 @@ public sealed class WhitelistResolver
             {
                 domains.Add(entry.Normalized);
             }
+            else if (entry.Kind == WhitelistEntryKind.WildcardDomain)
+            {
+                domains.Add(entry.Normalized);
+                domains.Add($"www.{entry.Normalized}");
+            }
             else if (entry.Address is not null)
             {
                 var key = $"{entry.Address}/{entry.PrefixLength}";

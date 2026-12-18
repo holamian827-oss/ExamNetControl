@@ -1,0 +1,7 @@
+ExamNetControl embeds the official signed WinDivert 2.2.2 binaries (WinDivert.dll and WinDivert64.sys).
+
+WinDivert
+Copyright (c) basil00 / reqrypt.org
+Project: https://github.com/basil00/Divert
+License: Dual-licensed under GNU Lesser General Public License v3 (LGPLv3) and GNU General Public License v2 (GPLv2).
+Full license texts: https://www.gnu.org/licenses/lgpl-3.0.txt
