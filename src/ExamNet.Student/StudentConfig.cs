@@ -1,5 +1,10 @@
+using System.Net.NetworkInformation;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ExamNet.Shared;
+using Microsoft.Win32;
 
 namespace ExamNet.Student;
 
@@ -10,8 +15,15 @@ public sealed class StudentConfig
     public string? TeacherIp { get; set; }
     public int UdpDiscoveryPort { get; set; } = Defaults.UdpDiscoveryPort;
     public int TcpControlPort { get; set; } = Defaults.TcpControlPort;
-    public string StudentId { get; set; } = string.Empty;
     public string AdminPasswordHash { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Dynamically derived at runtime from MachineName + physical NIC MAC addresses.
+    /// Intentionally NOT saved to student-config.json so master-image disk cloning (网络同传/还原卡)
+    /// across 60+ lab PCs never produces duplicate StudentIds.
+    /// </summary>
+    [JsonIgnore]
+    public string StudentId { get; private set; } = string.Empty;
 
     public static string ProgramDataDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ExamNetControl");
@@ -37,13 +49,9 @@ public sealed class StudentConfig
         string? source = null;
 
         if (File.Exists(ProgramDataConfigPath))
-        {
             source = ProgramDataConfigPath;
-        }
         else if (File.Exists(LocalConfigPath))
-        {
             source = LocalConfigPath;
-        }
 
         if (source is not null)
         {
@@ -68,20 +76,59 @@ public sealed class StudentConfig
             cfg.UdpDiscoveryPort = Defaults.UdpDiscoveryPort;
         if (cfg.TcpControlPort <= 0 || cfg.TcpControlPort > 65535)
             cfg.TcpControlPort = Defaults.TcpControlPort;
-        if (string.IsNullOrWhiteSpace(cfg.StudentId))
+
+        cfg.StudentId = ComputeHardwareStudentId();
+        return cfg;
+    }
+
+    public static string ComputeHardwareStudentId()
+    {
+        var host = Environment.MachineName.Trim().ToUpperInvariant();
+        var macs = new List<string>();
+
+        try
         {
-            cfg.StudentId = $"{Environment.MachineName}-{Guid.NewGuid().ToString("N")[..8]}".ToUpperInvariant();
-            try
+            var nics = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.NetworkInterfaceType is NetworkInterfaceType.Ethernet
+                            or NetworkInterfaceType.GigabitEthernet
+                            or NetworkInterfaceType.FastEthernetT
+                            or NetworkInterfaceType.Wireless80211)
+                .ToList();
+
+            if (nics.Count == 0)
             {
-                cfg.SaveToProgramData();
+                nics = NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(n => n.NetworkInterfaceType is not NetworkInterfaceType.Loopback
+                                and not NetworkInterfaceType.Tunnel)
+                    .ToList();
             }
-            catch
+
+            foreach (var nic in nics)
             {
-                // Non-admin console run may not have write access to ProgramData
+                var bytes = nic.GetPhysicalAddress().GetAddressBytes();
+                if (bytes.Length >= 6 && bytes.Any(b => b != 0))
+                {
+                    macs.Add(Convert.ToHexString(bytes));
+                }
             }
         }
+        catch { }
 
-        return cfg;
+        macs.Sort(StringComparer.Ordinal);
+        string identitySource;
+        if (macs.Count > 0)
+        {
+            identitySource = $"{host}|{string.Join(",", macs)}";
+        }
+        else
+        {
+            var machineGuid = Registry.GetValue(
+                @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography", "MachineGuid", null)?.ToString() ?? string.Empty;
+            identitySource = $"{host}|{machineGuid}";
+        }
+
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identitySource)))[..8];
+        return $"{host}-{hash}";
     }
 
     public void SaveToProgramData()

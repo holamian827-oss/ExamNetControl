@@ -2,7 +2,7 @@ namespace ExamNet.Shared;
 
 public static class Defaults
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.1.1";
     public const string RoomId = "room-101";
     public const string SharedSecret = "change-me-exam-secret-101";
     public const int UdpDiscoveryPort = 45678;

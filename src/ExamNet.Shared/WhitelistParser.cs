@@ -18,7 +18,8 @@ public sealed record ParsedWhitelistEntry(
     string Normalized,
     WhitelistEntryKind Kind,
     IPAddress? Address = null,
-    byte PrefixLength = 0);
+    byte PrefixLength = 0,
+    ushort? Port = null);
 
 public sealed record WhitelistParseResult(
     List<ParsedWhitelistEntry> Entries,
@@ -43,14 +44,19 @@ public static class WhitelistParser
                 line = line[..commentIdx].Trim();
 
             var candidate = line;
+            ushort? customPort = null;
 
             if (candidate.Contains("://", StringComparison.Ordinal))
             {
                 if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
                 {
+                    if (!uri.IsDefaultPort && uri.Port is > 0 and <= 65535)
+                        customPort = (ushort)uri.Port;
+
                     if (!string.IsNullOrEmpty(uri.AbsolutePath) && uri.AbsolutePath != "/")
                     {
-                        warnings.Add($"“{line}” 已自动提取域名 “{uri.Host}”（HTTPS 按域名/SNI 放行）。");
+                        var hostDesc = customPort.HasValue ? $"{uri.Host}:{customPort.Value}" : uri.Host;
+                        warnings.Add($"“{line}” 已自动提取域名 “{hostDesc}”（HTTPS 按域名/SNI 放行）。");
                     }
                     candidate = uri.Host;
                 }
@@ -86,22 +92,39 @@ public static class WhitelistParser
                 candidate = parts[0];
             }
 
-            if (!candidate.StartsWith('[') && candidate.Count(c => c == ':') == 1)
+            // Extract optional :port (handles both host:port and [ipv6]:port)
+            if (candidate.StartsWith('['))
             {
-                candidate = candidate.Split(':')[0];
+                int close = candidate.IndexOf(']');
+                if (close > 0)
+                {
+                    var rest = candidate[(close + 1)..];
+                    if (rest.StartsWith(':') && ushort.TryParse(rest[1..], out var p) && p > 0)
+                        customPort = p;
+                    candidate = candidate[1..close];
+                }
             }
-            candidate = candidate.Trim('[', ']', '.').ToLowerInvariant();
+            else if (candidate.Count(c => c == ':') == 1)
+            {
+                var parts = candidate.Split(':');
+                if (ushort.TryParse(parts[1], out var p) && p > 0)
+                    customPort = p;
+                candidate = parts[0];
+            }
 
+            candidate = candidate.Trim('[', ']', '.').ToLowerInvariant();
             if (string.IsNullOrEmpty(candidate))
                 continue;
+
+            var portSuffix = customPort.HasValue ? $":{customPort.Value}" : string.Empty;
 
             if (candidate.StartsWith("*."))
             {
                 var baseDomain = candidate[2..].Trim('.');
                 if (!string.IsNullOrWhiteSpace(baseDomain) && Uri.CheckHostName(baseDomain) == UriHostNameType.Dns && baseDomain.Contains('.'))
                 {
-                    if (seen.Add($"wc:{baseDomain}"))
-                        entries.Add(new ParsedWhitelistEntry(line, baseDomain, WhitelistEntryKind.WildcardDomain));
+                    if (seen.Add($"wc:{baseDomain}{portSuffix}"))
+                        entries.Add(new ParsedWhitelistEntry(line, baseDomain, WhitelistEntryKind.WildcardDomain, Port: customPort));
                 }
                 else
                 {
@@ -115,23 +138,23 @@ public static class WhitelistParser
                 if (ip.AddressFamily == AddressFamily.InterNetwork)
                 {
                     var norm = ip.ToString();
-                    if (seen.Add($"ip4:{norm}"))
-                        entries.Add(new ParsedWhitelistEntry(line, norm, WhitelistEntryKind.Ipv4, ip, 32));
+                    if (seen.Add($"ip4:{norm}{portSuffix}"))
+                        entries.Add(new ParsedWhitelistEntry(line, norm, WhitelistEntryKind.Ipv4, ip, 32, customPort));
                     continue;
                 }
                 if (ip.AddressFamily == AddressFamily.InterNetworkV6)
                 {
                     var norm = ip.ToString();
-                    if (seen.Add($"ip6:{norm}"))
-                        entries.Add(new ParsedWhitelistEntry(line, norm, WhitelistEntryKind.Ipv6, ip, 128));
+                    if (seen.Add($"ip6:{norm}{portSuffix}"))
+                        entries.Add(new ParsedWhitelistEntry(line, norm, WhitelistEntryKind.Ipv6, ip, 128, customPort));
                     continue;
                 }
             }
 
             if (Uri.CheckHostName(candidate) == UriHostNameType.Dns && candidate.Contains('.'))
             {
-                if (seen.Add($"dom:{candidate}"))
-                    entries.Add(new ParsedWhitelistEntry(line, candidate, WhitelistEntryKind.Domain));
+                if (seen.Add($"dom:{candidate}{portSuffix}"))
+                    entries.Add(new ParsedWhitelistEntry(line, candidate, WhitelistEntryKind.Domain, Port: customPort));
             }
             else
             {

@@ -28,7 +28,7 @@ public sealed class WinDivertEngine : IDisposable
             "ipv6.DstAddr < ff00::" +
         "))";
 
-    private static readonly ushort[] InspectedWebPorts = { 80, 443, 8080, 8443 };
+    private static readonly ushort[] DefaultWebPorts = { 80, 443, 8080, 8443 };
 
     private readonly ILogger<WinDivertEngine> _logger;
     private readonly object _sync = new();
@@ -36,10 +36,9 @@ public sealed class WinDivertEngine : IDisposable
 
     private IntPtr _handle = IntPtr.Zero;
     private Thread? _workerThread;
+    private Timer? _housekeepingTimer;
     private volatile bool _running;
     private volatile FilterSnapshot _snapshot = FilterSnapshot.Empty;
-    private long _lastDnsScanTicks;
-    private long _lastFlowCleanupTicks;
     private bool _disposed;
 
     public bool IsLocked => _running && _handle != IntPtr.Zero;
@@ -73,26 +72,40 @@ public sealed class WinDivertEngine : IDisposable
             var parsed = WhitelistParser.ParseLines(rawWhitelistLines);
             var matcher = new DomainMatcher(parsed.Entries);
             var ipRules = new List<IpRule>();
+            var inspectedPorts = new HashSet<ushort>(DefaultWebPorts);
+
             foreach (var e in parsed.Entries)
             {
                 if (e.Address is not null)
                     ipRules.Add(new IpRule(e.Address, e.PrefixLength));
+                if (e.Port.HasValue && e.Port.Value > 0)
+                    inspectedPorts.Add(e.Port.Value);
             }
 
             var dnsServers = CollectAllowedDnsServers();
-            _snapshot = new FilterSnapshot(matcher, ipRules, dnsServers, teacherIp);
-            Volatile.Write(ref _lastDnsScanTicks, Environment.TickCount64);
+            _snapshot = new FilterSnapshot(matcher, ipRules, dnsServers, teacherIp, inspectedPorts);
 
-            // Clear old allowed flows when whitelist changes so revoked domains stop immediately
-            _flows.Clear();
+            // Preserve active Allowed flows whose matched domain is STILL whitelisted (zero interruption when adding sites!).
+            // Remove revoked/pending/blocked flows immediately.
+            foreach (var kv in _flows)
+            {
+                var entry = kv.Value;
+                bool stillAllowed = entry.State == FlowState.Allowed &&
+                                    !string.IsNullOrEmpty(entry.MatchedHost) &&
+                                    matcher.IsMatch(entry.MatchedHost);
+                if (!stillAllowed)
+                {
+                    _flows.TryRemove(kv.Key, out _);
+                }
+            }
 
             if (!_running)
             {
                 StartDriverLoop();
             }
 
-            _logger.LogInformation("WinDivert SNI policy applied. Domains/Wildcards={Dom}, IP/CIDR={Ip}, DNS={Dns}",
-                matcher.RuleCount, ipRules.Count, dnsServers.Count);
+            _logger.LogInformation("WinDivert SNI policy applied. Domains/Wildcards={Dom}, IP/CIDR={Ip}, Ports={Ports}, DNS={Dns}",
+                matcher.RuleCount, ipRules.Count, inspectedPorts.Count, dnsServers.Count);
         }
     }
 
@@ -104,6 +117,9 @@ public sealed class WinDivertEngine : IDisposable
                 return;
 
             _running = false;
+            _housekeepingTimer?.Dispose();
+            _housekeepingTimer = null;
+
             var h = _handle;
             _handle = IntPtr.Zero;
 
@@ -137,6 +153,10 @@ public sealed class WinDivertEngine : IDisposable
 
         _handle = h;
         _running = true;
+
+        // Offload DNS NIC scanning & idle flow cleanup to a background timer (zero latency on packet hot path!)
+        _housekeepingTimer = new Timer(_ => BackgroundHousekeeping(), null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20));
+
         _workerThread = new Thread(() => PacketLoop(h))
         {
             Name = "WinDivert-SNI-Loop",
@@ -171,8 +191,6 @@ public sealed class WinDivertEngine : IDisposable
             {
                 // Fail-closed on malformed packet parsing errors while locked
             }
-
-            PeriodicHousekeeping();
         }
     }
 
@@ -227,7 +245,7 @@ public sealed class WinDivertEngine : IDisposable
 
         if (pkt.IsSynOnly)
         {
-            if (IsInspectedWebPort(pkt.DstPort))
+            if (snap.InspectedPorts.Contains(pkt.DstPort))
             {
                 _flows[key] = new FlowEntry(FlowState.PendingInspection, now);
                 Reinject(handle, buffer, (uint)len, ref addr);
@@ -241,7 +259,7 @@ public sealed class WinDivertEngine : IDisposable
 
         if (!_flows.TryGetValue(key, out var flow))
         {
-            // Already-established pre-lock external flow: block & RST immediately!
+            // Already-established pre-lock external flow or revoked whitelist flow: block & RST immediately!
             if (!pkt.IsFinOrRst)
                 SendInboundRst(handle, pkt, addr);
             return;
@@ -279,26 +297,29 @@ public sealed class WinDivertEngine : IDisposable
         }
 
         var payloadSpan = buffer.AsSpan(pkt.PayloadOffset, pkt.PayloadLength);
-        ReadOnlySpan<byte> combined = payloadSpan;
+        ReadOnlySpan<byte> combined;
 
-        if (flow.PendingBuffer is not null)
+        if (flow.HasPendingData)
         {
-            flow.AppendPending(buffer, len, addr, payloadSpan);
+            // Deduplicate TCP retransmissions by sequence number so split ClientHello reassembly never corrupts offsets
+            flow.TryAppendSegment(buffer, len, addr, pkt.TcpSeq, payloadSpan);
             combined = flow.GetCombinedPayload();
+        }
+        else
+        {
+            combined = payloadSpan;
         }
 
         var inspect = InspectWebPayload(combined);
 
         if (inspect.Status == InspectStatus.NeedMoreData)
         {
-            // Buffer split ClientHello (e.g., Chrome ML-KEM post-quantum ClientHello spanning 2 TCP segments)
-            if (flow.PendingBuffer is null)
+            if (!flow.HasPendingData)
             {
-                flow.AppendPending(buffer, len, addr, payloadSpan);
+                flow.TryAppendSegment(buffer, len, addr, pkt.TcpSeq, payloadSpan);
             }
-            if (flow.TotalBufferedBytes > 8192 || flow.BufferedPacketCount >= 6)
+            if (flow.TotalBufferedBytes > 8192 || flow.BufferedPacketCount >= 8)
             {
-                // Too much data without a valid SNI/Host -> block
                 flow.State = FlowState.Blocked;
                 flow.ClearPending();
                 SendInboundRst(handle, pkt, addr);
@@ -308,6 +329,7 @@ public sealed class WinDivertEngine : IDisposable
 
         if (inspect.Status == InspectStatus.Found && !string.IsNullOrEmpty(inspect.HostName) && snap.Domains.IsMatch(inspect.HostName))
         {
+            flow.MatchedHost = inspect.HostName;
             flow.State = FlowState.Allowed;
             if (flow.PendingBuffer is not null)
             {
@@ -331,6 +353,38 @@ public sealed class WinDivertEngine : IDisposable
         SendInboundRst(handle, pkt, addr);
     }
 
+    private void BackgroundHousekeeping()
+    {
+        if (!_running)
+            return;
+
+        try
+        {
+            // 1. Refresh system NIC DNS servers off the packet hot path
+            var freshDns = CollectAllowedDnsServers();
+            lock (_sync)
+            {
+                if (_running)
+                {
+                    var cur = _snapshot;
+                    _snapshot = new FilterSnapshot(cur.Domains, cur.IpRules, freshDns, cur.TeacherIp, cur.InspectedPorts);
+                }
+            }
+
+            // 2. Prune idle flows
+            long now = Environment.TickCount64;
+            foreach (var kv in _flows)
+            {
+                long maxIdle = kv.Value.State == FlowState.PendingInspection ? 10_000 : 300_000;
+                if (now - kv.Value.LastSeenTicks > maxIdle)
+                {
+                    _flows.TryRemove(kv.Key, out _);
+                }
+            }
+        }
+        catch { }
+    }
+
     private static InspectResult InspectWebPayload(ReadOnlySpan<byte> payload)
     {
         if (payload.Length > 0 && payload[0] == 0x16)
@@ -341,13 +395,6 @@ public sealed class WinDivertEngine : IDisposable
         }
 
         return PacketInspector.ExtractHttpHost(payload);
-    }
-
-    private static bool IsInspectedWebPort(ushort port)
-    {
-        foreach (var p in InspectedWebPorts)
-            if (p == port) return true;
-        return false;
     }
 
     private static bool IsAllowedDns(ReadOnlySpan<byte> dstIp, bool isV6, List<IPAddress> dnsServers)
@@ -385,34 +432,6 @@ public sealed class WinDivertEngine : IDisposable
         WinDivertNative.WinDivertSend(handle, rst, (uint)rst.Length, out _, ref rstAddr);
     }
 
-    private void PeriodicHousekeeping()
-    {
-        long now = Environment.TickCount64;
-
-        // Refresh system NIC DNS servers every 20 seconds (handles DHCP renewal / network switch)
-        if (now - Volatile.Read(ref _lastDnsScanTicks) >= 20_000)
-        {
-            Volatile.Write(ref _lastDnsScanTicks, now);
-            var cur = _snapshot;
-            var freshDns = CollectAllowedDnsServers();
-            _snapshot = new FilterSnapshot(cur.Domains, cur.IpRules, freshDns, cur.TeacherIp);
-        }
-
-        // Prune idle flows every 30 seconds
-        if (now - Volatile.Read(ref _lastFlowCleanupTicks) >= 30_000)
-        {
-            Volatile.Write(ref _lastFlowCleanupTicks, now);
-            foreach (var kv in _flows)
-            {
-                long maxIdle = kv.Value.State == FlowState.PendingInspection ? 10_000 : 300_000;
-                if (now - kv.Value.LastSeenTicks > maxIdle)
-                {
-                    _flows.TryRemove(kv.Key, out _);
-                }
-            }
-        }
-    }
-
     public static List<IPAddress> CollectAllowedDnsServers()
     {
         var result = new List<IPAddress>();
@@ -425,7 +444,6 @@ public sealed class WinDivertEngine : IDisposable
                 result.Add(ip);
         }
 
-        // 1. All active NIC system DNS servers
         try
         {
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -438,7 +456,6 @@ public sealed class WinDivertEngine : IDisposable
         }
         catch { }
 
-        // 2. Well-known public DNS servers (strictly port 53 only, prevents DNS failures while blocking DoH/443)
         foreach (var s in Defaults.WellKnownDnsServers)
         {
             if (IPAddress.TryParse(s, out var ip))
@@ -460,34 +477,51 @@ public sealed class WinDivertEngine : IDisposable
 
     private sealed class FilterSnapshot
     {
-        public static readonly FilterSnapshot Empty = new(new DomainMatcher(Array.Empty<ParsedWhitelistEntry>()), new(), new(), null);
+        public static readonly FilterSnapshot Empty = new(
+            new DomainMatcher(Array.Empty<ParsedWhitelistEntry>()),
+            new(),
+            new(),
+            null,
+            new HashSet<ushort>(DefaultWebPorts));
 
         public DomainMatcher Domains { get; }
         public List<IpRule> IpRules { get; }
         public List<IPAddress> DnsServers { get; }
         public IPAddress? TeacherIp { get; }
+        public HashSet<ushort> InspectedPorts { get; }
         public int RuleCount => Domains.RuleCount + IpRules.Count;
 
-        public FilterSnapshot(DomainMatcher domains, List<IpRule> ipRules, List<IPAddress> dnsServers, IPAddress? teacherIp)
+        public FilterSnapshot(
+            DomainMatcher domains,
+            List<IpRule> ipRules,
+            List<IPAddress> dnsServers,
+            IPAddress? teacherIp,
+            HashSet<ushort> inspectedPorts)
         {
             Domains = domains;
             IpRules = ipRules;
             DnsServers = dnsServers;
             TeacherIp = teacherIp;
+            InspectedPorts = inspectedPorts;
         }
     }
 
-    private enum FlowState { PendingInspection, Allowed, Blocked }
+    internal enum FlowState { PendingInspection, Allowed, Blocked }
 
-    private sealed record SavedPacket(byte[] Packet, WinDivertNative.WINDIVERT_ADDRESS Addr);
+    internal sealed record SavedPacket(byte[] Packet, WinDivertNative.WINDIVERT_ADDRESS Addr);
 
-    private sealed class FlowEntry
+    internal sealed class FlowEntry
     {
         public FlowState State;
         public long LastSeenTicks;
+        public string? MatchedHost;
         public List<SavedPacket>? PendingBuffer;
         private MemoryStream? _payloadAccum;
-        public int TotalBufferedBytes { get; private set; }
+        private bool _hasSeq;
+        private uint _nextExpectedSeq;
+
+        public bool HasPendingData => _payloadAccum is not null && _payloadAccum.Length > 0;
+        public int TotalBufferedBytes => (int)(_payloadAccum?.Length ?? 0);
         public int BufferedPacketCount => PendingBuffer?.Count ?? 0;
 
         public FlowEntry(FlowState state, long now)
@@ -496,16 +530,62 @@ public sealed class WinDivertEngine : IDisposable
             LastSeenTicks = now;
         }
 
-        public void AppendPending(byte[] packet, int len, WinDivertNative.WINDIVERT_ADDRESS addr, ReadOnlySpan<byte> payload)
+        /// <summary>
+        /// Appends a TCP segment while deduplicating retransmissions and handling partial overlaps by TcpSeq.
+        /// </summary>
+        public bool TryAppendSegment(byte[] packet, int len, WinDivertNative.WINDIVERT_ADDRESS addr, uint tcpSeq, ReadOnlySpan<byte> payload)
         {
+            if (payload.Length == 0)
+                return false;
+
             PendingBuffer ??= new List<SavedPacket>(4);
             _payloadAccum ??= new MemoryStream(2048);
 
+            if (!_hasSeq)
+            {
+                _hasSeq = true;
+                _nextExpectedSeq = tcpSeq + (uint)payload.Length;
+                _payloadAccum.Write(payload);
+                AddPacketCopy(packet, len, addr);
+                return true;
+            }
+
+            int delta = unchecked((int)(tcpSeq - _nextExpectedSeq));
+            if (delta == 0)
+            {
+                // Exact next contiguous segment
+                _nextExpectedSeq += (uint)payload.Length;
+                _payloadAccum.Write(payload);
+                AddPacketCopy(packet, len, addr);
+                return true;
+            }
+
+            if (delta < 0)
+            {
+                // Retransmission or partial overlap
+                int alreadyHave = -delta;
+                if (alreadyHave >= payload.Length)
+                {
+                    // Pure duplicate retransmit — ignore without corrupting stream!
+                    return false;
+                }
+
+                var tail = payload.Slice(alreadyHave);
+                _nextExpectedSeq += (uint)tail.Length;
+                _payloadAccum.Write(tail);
+                AddPacketCopy(packet, len, addr);
+                return true;
+            }
+
+            // Out-of-order future gap: ignore for stream accumulation (local OS stack sends outbound segments in order)
+            return false;
+        }
+
+        private void AddPacketCopy(byte[] packet, int len, WinDivertNative.WINDIVERT_ADDRESS addr)
+        {
             var copy = new byte[len];
             Buffer.BlockCopy(packet, 0, copy, 0, len);
-            PendingBuffer.Add(new SavedPacket(copy, addr));
-            _payloadAccum.Write(payload);
-            TotalBufferedBytes += payload.Length;
+            PendingBuffer!.Add(new SavedPacket(copy, addr));
         }
 
         public ReadOnlySpan<byte> GetCombinedPayload()
@@ -516,7 +596,8 @@ public sealed class WinDivertEngine : IDisposable
             PendingBuffer = null;
             _payloadAccum?.Dispose();
             _payloadAccum = null;
-            TotalBufferedBytes = 0;
+            _hasSeq = false;
+            _nextExpectedSeq = 0;
         }
     }
 

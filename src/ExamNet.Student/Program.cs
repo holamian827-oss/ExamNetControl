@@ -76,7 +76,7 @@ static int RunSelfTest()
     }
     Console.WriteLine("[PASS] WinDivert.dll loaded & ExternalOutboundFilter compiled cleanly.");
 
-    // 2. Verify TLS ClientHello SNI extraction (including split-packet NeedMoreData)
+    // 2. Verify TLS ClientHello SNI extraction + split-packet TCP retransmission dedup
     var sniHost = "cdn.luogu.com.cn";
     var ch = BuildSyntheticClientHello(sniHost);
     var resFull = PacketInspector.ExtractTlsSni(ch);
@@ -85,13 +85,32 @@ static int RunSelfTest()
         Console.WriteLine($"[FAIL] SNI extraction failed: {resFull}");
         return 1;
     }
-    var resHalf = PacketInspector.ExtractTlsSni(ch.AsSpan(0, ch.Length - 6));
+    int splitAt = ch.Length - 10;
+    var seg1 = ch.AsSpan(0, splitAt);
+    var seg2 = ch.AsSpan(splitAt);
+    var resHalf = PacketInspector.ExtractTlsSni(seg1);
     if (resHalf.Status != InspectStatus.NeedMoreData)
     {
         Console.WriteLine($"[FAIL] Split ClientHello expected NeedMoreData, got {resHalf.Status}");
         return 1;
     }
-    Console.WriteLine($"[PASS] TLS ClientHello SNI extracted ({resFull.HostName}) + split-segment buffering verified.");
+    var dummyAddr = new WinDivertNative.WINDIVERT_ADDRESS();
+    var flow = new WinDivertEngine.FlowEntry(WinDivertEngine.FlowState.PendingInspection, 0);
+    flow.TryAppendSegment(ch, splitAt, dummyAddr, 1000, seg1);
+    // Simulate TCP retransmission of seg1 (same seq 1000) — must be deduplicated!
+    if (flow.TryAppendSegment(ch, splitAt, dummyAddr, 1000, seg1))
+    {
+        Console.WriteLine("[FAIL] Duplicate TCP retransmission was not ignored.");
+        return 1;
+    }
+    flow.TryAppendSegment(ch, seg2.Length, dummyAddr, (uint)(1000 + splitAt), seg2);
+    var resReassembled = PacketInspector.ExtractTlsSni(flow.GetCombinedPayload());
+    if (resReassembled.Status != InspectStatus.Found || resReassembled.HostName != sniHost)
+    {
+        Console.WriteLine($"[FAIL] Reassembled SNI after retransmit failed: {resReassembled}");
+        return 1;
+    }
+    Console.WriteLine($"[PASS] TLS ClientHello SNI extracted ({resFull.HostName}) + split-segment retransmit dedup verified.");
 
     // 3. Verify HTTP Host extraction
     var httpBytes = Encoding.ASCII.GetBytes("GET /problem/P1001 HTTP/1.1\r\nHost: www.luogu.com.cn:80\r\nUser-Agent: test\r\n\r\n");
@@ -103,22 +122,32 @@ static int RunSelfTest()
     }
     Console.WriteLine($"[PASS] HTTP Host extracted ({resHttp.HostName}).");
 
-    // 4. Verify Wildcard & DomainMatcher
-    var parsed = WhitelistParser.ParseLines(new[] { "*.luogu.com.cn", "pintia.cn", "https://oj.school.edu.cn/exam/1" });
+    // 4. Verify Wildcard, DomainMatcher & custom ports (e.g. :8888, :9000)
+    var parsed = WhitelistParser.ParseLines(new[]
+    {
+        "*.luogu.com.cn",
+        "pintia.cn",
+        "https://oj.school.edu.cn:8888/exam/1",
+        "exam.local.edu.cn:9000"
+    });
     var matcher = new DomainMatcher(parsed.Entries);
+    var ports = parsed.Entries.Where(e => e.Port.HasValue).Select(e => e.Port!.Value).ToHashSet();
     bool ok = matcher.IsMatch("luogu.com.cn")
               && matcher.IsMatch("cdn.luogu.com.cn")
               && matcher.IsMatch("a.b.luogu.com.cn")
               && !matcher.IsMatch("fakeluogu.com.cn")
               && matcher.IsMatch("pintia.cn")
               && !matcher.IsMatch("sub.pintia.cn")
-              && matcher.IsMatch("oj.school.edu.cn");
+              && matcher.IsMatch("oj.school.edu.cn")
+              && matcher.IsMatch("exam.local.edu.cn")
+              && ports.Contains(8888)
+              && ports.Contains(9000);
     if (!ok)
     {
-        Console.WriteLine("[FAIL] DomainMatcher assertions failed.");
+        Console.WriteLine("[FAIL] DomainMatcher or custom port assertions failed.");
         return 1;
     }
-    Console.WriteLine("[PASS] Wildcard & exact domain matching verified.");
+    Console.WriteLine("[PASS] Wildcard, exact domain & custom port (:8888, :9000) parsing verified.");
 
     // 5. Verify Challenge-Response session key derivation
     var sk = Security.DeriveSessionKey("secret1", "nonce-abc");
@@ -129,6 +158,16 @@ static int RunSelfTest()
         return 1;
     }
     Console.WriteLine("[PASS] Challenge-Response session HMAC & monotonic sequence verified.");
+
+    // 6. Verify dynamic hardware-derived StudentId
+    var id1 = StudentConfig.ComputeHardwareStudentId();
+    var id2 = StudentConfig.ComputeHardwareStudentId();
+    if (string.IsNullOrWhiteSpace(id1) || id1 != id2)
+    {
+        Console.WriteLine($"[FAIL] Hardware StudentId unstable: {id1} vs {id2}");
+        return 1;
+    }
+    Console.WriteLine($"[PASS] Dynamic clone-safe StudentId verified ({id1}).");
 
     Console.WriteLine("ALL SELF-TESTS PASSED.");
     return 0;

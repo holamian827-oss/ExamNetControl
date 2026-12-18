@@ -98,7 +98,6 @@ public sealed class TeacherConfig
             TeacherIp = string.IsNullOrWhiteSpace(pinnedTeacherIp) ? null : pinnedTeacherIp.Trim(),
             UdpDiscoveryPort,
             TcpControlPort,
-            StudentId = string.Empty,
             AdminPasswordHash = string.IsNullOrEmpty(adminPassword) ? string.Empty : Security.HashPassword(adminPassword)
         };
         var json = JsonSerializer.Serialize(payload, JsonOptions);
